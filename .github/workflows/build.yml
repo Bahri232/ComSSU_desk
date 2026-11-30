@@ -109,6 +109,7 @@ jobs:
           flutter config --no-enable-swift-package-manager
           export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
           bash .github/patches/apply_flutter_3.44_source_patches.sh
+          sed -i 's/cardTheme: CardTheme(/cardTheme: CardThemeData(/g' flutter/lib/common.dart
           cd "$(dirname "$(which flutter)")"
           sed -i -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' ../packages/flutter/lib/src/scheduler/binding.dart || true
 
@@ -170,9 +171,11 @@ jobs:
 
       - name: Install vcpkg dependencies (Windows)
         if: matrix.platform == 'windows'
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
         shell: bash
         run: |
-          if ! $VCPKG_ROOT/vcpkg install --triplet ${{ matrix.vcpkg_triplet }} --x-install-root="$VCPKG_ROOT/installed"; then
+          if ! $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --host-triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"; then
             find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
               echo "$_1:"
               echo "======"
@@ -181,6 +184,14 @@ jobs:
               echo ""
             done
             exit 1
+          fi
+          if [ -d "$VCPKG_ROOT/installed/x64-windows/include" ]; then
+            mkdir -p "$VCPKG_ROOT/installed/x64-windows-static/include"
+            cp -rn "$VCPKG_ROOT/installed/x64-windows/include/"* "$VCPKG_ROOT/installed/x64-windows-static/include/" || true
+          fi
+          if [ -d "$VCPKG_ROOT/installed/x64-windows/lib" ]; then
+            mkdir -p "$VCPKG_ROOT/installed/x64-windows-static/lib"
+            cp -rn "$VCPKG_ROOT/installed/x64-windows/lib/"* "$VCPKG_ROOT/installed/x64-windows-static/lib/" || true
           fi
 
       - name: Install vcpkg dependencies (macOS)
