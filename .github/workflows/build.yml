@@ -1,0 +1,279 @@
+name: Build ComSSU_desk
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+      - main
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+
+env:
+  VERSION: "1.5.3"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  CARGO_EXPAND_VERSION: "1.0.95"
+  FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows x64
+            platform: windows
+            arch: x64
+            target: x86_64-pc-windows-msvc
+            rust: "1.75"
+            flutter: "3.24.5"
+            vcpkg_triplet: x64-windows-static
+            artifact_name: comssu-desk-windows-x64
+          - os: macos-latest
+            name: macOS arm64
+            platform: macos
+            arch: aarch64
+            target: aarch64-apple-darwin
+            rust: "1.81"
+            flutter: "3.44.9"
+            vcpkg_triplet: arm64-osx
+            artifact_name: comssu-desk-macos-arm64
+
+    steps:
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install LLVM and Clang (Windows)
+        if: matrix.platform == 'windows'
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: "15.0.6"
+
+      - name: Install build tools & NASM (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          brew install llvm create-dmg pkg-config gnu-sed
+          wget https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          unzip -q nasm-2.16.03-macosx.zip
+          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
+          nasm --version
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ matrix.flutter }}
+          architecture: ${{ matrix.platform == 'windows' && 'x64' || '' }}
+
+      - name: Configure Flutter (Windows)
+        if: matrix.platform == 'windows'
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          $flutterDir = (Get-Command flutter).Source | Split-Path | Split-Path
+          $engineDir = Join-Path $flutterDir "bin\cache\artifacts\engine\windows-x64-release"
+          if (!(Test-Path $engineDir)) { New-Item -ItemType Directory -Force -Path $engineDir }
+          Copy-Item -Path windows-x64-release\* -Destination $engineDir -Recurse -Force
+          if (Test-Path "C:\hostedtoolcache\windows\flutter\stable-${{ matrix.flutter }}-x64\bin\cache\artifacts\engine\windows-x64-release") {
+            Copy-Item -Path windows-x64-release\* -Destination "C:\hostedtoolcache\windows\flutter\stable-${{ matrix.flutter }}-x64\bin\cache\artifacts\engine\windows-x64-release" -Recurse -Force
+          }
+
+      - name: Patch Flutter dropdown menu (Windows)
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+
+      - name: Configure Flutter & patch sources (macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          flutter config --no-enable-swift-package-manager
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+          bash .github/patches/apply_flutter_3.44_source_patches.sh
+          cd "$(dirname "$(which flutter)")"
+          sed -i -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' ../packages/flutter/lib/src/scheduler/binding.dart || true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ matrix.rust }}
+          targets: ${{ matrix.target }}
+          components: "rustfmt"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: comssu-${{ matrix.os }}
+
+      - name: Cache bridge codegen tools
+        uses: actions/cache@v4
+        id: cache-frb
+        with:
+          path: |
+            ~/.cargo/bin/cargo-expand
+            ~/.cargo/bin/cargo-expand.exe
+            ~/.cargo/bin/flutter_rust_bridge_codegen
+            ~/.cargo/bin/flutter_rust_bridge_codegen.exe
+          key: frb-codegen-${{ runner.os }}-${{ env.FLUTTER_RUST_BRIDGE_VERSION }}
+
+      - name: Install flutter_rust_bridge_codegen
+        if: steps.cache-frb.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
+          cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
+
+      - name: Generate Flutter Rust Bridge
+        shell: bash
+        run: |
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+          export PATH="$HOME/.cargo/bin:$PATH"
+          pushd flutter && flutter pub get && popd
+          flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h || true
+          if [ ! -f "./flutter/lib/generated_bridge.freezed.dart" ]; then
+            pushd flutter && dart run build_runner build --delete-conflicting-outputs && popd
+          fi
+
+      - name: Setup vcpkg (Windows)
+        if: matrix.platform == 'windows'
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Setup vcpkg (macOS)
+        if: matrix.platform == 'macos'
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Install vcpkg dependencies (Windows)
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: |
+          if ! $VCPKG_ROOT/vcpkg install --triplet ${{ matrix.vcpkg_triplet }} --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+              echo "$_1:"
+              echo "======"
+              cat "$_1"
+              echo "======"
+              echo ""
+            done
+            exit 1
+          fi
+
+      - name: Install vcpkg dependencies (macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          if ! $VCPKG_ROOT/vcpkg install --triplet ${{ matrix.vcpkg_triplet }} --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+              echo "$_1:"
+              echo "======"
+              cat "$_1"
+              echo "======"
+              echo ""
+            done
+            exit 1
+          fi
+
+      - name: Setup MSBuild (Windows)
+        if: matrix.platform == 'windows'
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build WindowInjection (Windows)
+        if: matrix.platform == 'windows'
+        run: |
+          git clone https://github.com/rustdesk-org/RustDeskTempTopMostWindow RustDeskTempTopMostWindow
+          cd RustDeskTempTopMostWindow
+          git checkout ecd8d6a139eee76845ea66423fb739af450fda90
+          msbuild WindowInjection/WindowInjection.vcxproj -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+
+      - name: Build ComSSU_desk (Windows)
+        if: matrix.platform == 'windows'
+        run: |
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          mv ./flutter/build/windows/x64/runner/Release ./rustdesk
+
+          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          Expand-Archive usbmmidd_v2.zip -DestinationPath .
+          Remove-Item -Path usbmmidd_v2\Win32 -Recurse
+          Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat"
+          mv -Force .\usbmmidd_v2 ./rustdesk
+
+          Copy-Item RustDeskTempTopMostWindow\WindowInjection\x64\Release\WindowInjection.dll .\rustdesk\ -Force
+
+      - name: Build self-extracting executable (Windows)
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: |
+          runner_res=$(find . -name "Runner.res");
+          if [ "$runner_res" != "" ]; then
+            cp $runner_res ./libs/portable/Runner.res;
+          fi
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+          popd
+          mkdir -p ./SignOutput
+          mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/ComSSU_desk-${{ env.VERSION }}-x64.exe
+
+      - name: Upload Windows Executable
+        if: matrix.platform == 'windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: comssu-desk-windows-x64
+          path: ./SignOutput/ComSSU_desk-${{ env.VERSION }}-x64.exe
+          if-no-files-found: error
+
+      - name: Build ComSSU_desk (macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          MIN_MACOS_VERSION="12.3"
+          sed -i -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
+          sed -i -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
+          sed -i -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
+          sed -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
+          echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}" >> "$GITHUB_ENV"
+
+          ./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit
+
+      - name: Package DMG (macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          CREATE_DMG="$(command -v create-dmg)"
+          CREATE_DMG="$(readlink -f "$CREATE_DMG")"
+          sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
+          create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 ComSSU_desk-${{ env.VERSION }}-arm64.dmg ./flutter/build/macos/Build/Products/Release/RustDesk.app
+
+      - name: Upload macOS DMG
+        if: matrix.platform == 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: comssu-desk-macos-arm64
+          path: ComSSU_desk-${{ env.VERSION }}-arm64.dmg
+          if-no-files-found: error
